@@ -3,9 +3,11 @@ from selenium.webdriver.firefox.firefox_binary import FirefoxBinary
 from seleniumrequests import Firefox
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
+import json
 from math import floor
 import os
 from pathlib import Path
+import signal
 import time
 from timeit import default_timer as timer
 from typing import List, Any
@@ -15,6 +17,8 @@ from program import Program
 
 class FipsSpider():
     base_url = 'https://fips.ru/'
+    state_dir = 'output'
+    state_file = 'state.json'
     entry_url = 'iiss/db.xhtml'
     search_url = 'iiss/search.xhtml'
     programs: List[Program] = []
@@ -23,11 +27,18 @@ class FipsSpider():
     def __init__(self):
         # Load the environment variables from the .env file
         load_dotenv(Path('.') / '.env', verbose=True, override=True)
+        os.makedirs(self.state_dir, exist_ok=True)
+        self.state_path = Path(self.state_dir) / self.state_file
         self.ids_seen = set()
         self.start_time = timer()
         self.programs_seen = 0
         self.authors_seen = 0
+        self.authors_at_start = 0
         self.total_authors = 0
+        self.authors: List[str] = []
+        self.next_index = 0
+        # чтобы save_state успел отработать при принудительном завершении (kill)
+        signal.signal(signal.SIGTERM, self._handle_sigterm)
         firefox_path = os.environ.get('firefox_binary')
         print(f'{firefox_path=}')
         #assert(firefox_path is not None)
@@ -110,7 +121,8 @@ class FipsSpider():
                     self.programs_skipped += 1
                     #print(f"пропущена программа: п: {program.owner}, a: {program.authors}")
             progress = f'{(self.authors_seen*100/self.total_authors):.2f}'
-            speed = ((timer() - self.start_time)/self.authors_seen)
+            done_now = max(1, self.authors_seen - self.authors_at_start)
+            speed = ((timer() - self.start_time)/done_now)
             remains = floor((self.total_authors-self.authors_seen)*speed)
             print(f'[{progress}%][{speed:.1f} с/авт.][осталось ~{timedelta(seconds=remains)}][Программ: {len(self.programs)}][Пропущено: {self.programs_skipped}] Автор #{self.authors_seen} {credentials.split()[0]} (из {self.total_authors}).', end='\r')
             try:
@@ -120,10 +132,20 @@ class FipsSpider():
                 # срабатывает, когда не удалось нажать/найти кнопку следующей программы, т.е. поиск закончен
                 is_done = True
 
-    def fetch(self, authors):
+    def fetch(self):
         self.start_time = timer()
-        for author in authors: 
-            self.fetch_author_programs(author)
+        self.authors_at_start = self.authors_seen
+        while self.next_index < len(self.authors):
+            author = self.authors[self.next_index]
+            try:
+                self.fetch_author_programs(author)
+            except BaseException as e:
+                self.save_state()
+                print(f'\nВыполнение прервано на авторе #{self.next_index + 1} из {len(self.authors)} ({author}): {type(e).__name__}: {e}')
+                print(f'Прогресс сохранен в {self.state_path}, перезапустите программу для продолжения с этого автора.')
+                raise
+            self.next_index += 1
+            self.save_state()
 
     def write_output(self, file_name: str) -> None:
         wb = openpyxl.Workbook()
@@ -137,7 +159,44 @@ class FipsSpider():
                        program.authors,
                        program.owner,
                        program.referat])
-        wb.save(file_name + '.xlsx')
+        wb.save(Path(self.state_dir) / (file_name + '.xlsx'))
+
+    def save_state(self) -> None:
+        data = {
+            'authors': self.authors,
+            'next_index': self.next_index,
+            'ids_seen': sorted(self.ids_seen),
+            'programs': [program.to_dict() for program in self.programs],
+        }
+        # атомарная запись: сначала во временный файл, затем переименование
+        tmp_path = self.state_path.with_suffix('.tmp')
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        tmp_path.replace(self.state_path)
+
+    def load_state(self) -> bool:
+        if not self.state_path.exists():
+            return False
+        try:
+            with open(self.state_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            self.authors = data['authors']
+            self.next_index = data['next_index']
+            self.ids_seen = set(data['ids_seen'])
+            self.programs = [Program.from_dict(d) for d in data['programs']]
+        except Exception as e:
+            print(f'ошибка чтения файла состояния ({e}), выполняется новый запуск')
+            return False
+        return True
+
+    def clear_state(self) -> None:
+        try:
+            os.remove(self.state_path)
+        except FileNotFoundError:
+            pass
+
+    def _handle_sigterm(self, signum, frame) -> None:
+        raise KeyboardInterrupt
  
     def parse_dir(self, dir_name: str) -> None:
         self.total_authors = 0
@@ -175,15 +234,23 @@ class FipsSpider():
         return payload
 
     def process_dir(self, dir_name: str) -> None:
-        payload = self.parse_dir(dir_name)
-        print(f'К обработке {self.total_authors} авторов.')
+        if self.load_state():
+            self.total_authors = len(self.authors)
+            self.authors_seen = self.next_index
+            print(f'Найдено сохранение состояния: обработано {self.next_index} из {self.total_authors} авторов, выгружено {len(self.programs)} программ.')
+            if self.next_index < self.total_authors:
+                print(f'Продолжаем с автора #{self.next_index + 1}.')
+        else:
+            payload = self.parse_dir(dir_name)
+            self.authors = [author for names in payload for author in names]
+            self.next_index = 0
+            self.total_authors = len(self.authors)
+            print(f'К обработке {self.total_authors} авторов.')
         start = timer()
-        total = 0
-        for names in payload:
-            total += len(names)
-            self.fetch(names)
+        self.fetch()
         elapsed_time = timer() - start
         now = datetime.now()
         self.write_output(f'Поиск_{now.year}-{now.month}-{now.day}')
+        self.clear_state()
         print(f'\nРАБОТА ЗАВЕРШЕНА. Выгружено {len(self.programs)} программ.')
-        print(f'Время работы {timedelta(seconds=elapsed_time)}. Производительность: {(elapsed_time/self.total_authors):.2f} сек./автор.')
+        print(f'Время работы {timedelta(seconds=elapsed_time)}. Производительность: {(elapsed_time/max(1, self.authors_seen - self.authors_at_start)):.2f} сек./автор.')

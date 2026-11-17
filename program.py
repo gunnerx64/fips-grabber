@@ -14,6 +14,23 @@ class Program:
         self.__referat = ''
         self.__authors = ''
         self.__owner = ''
+
+    def to_dict(self) -> dict:
+        return {'id': self.id, 'kind': self.kind, 'reg_date': self.reg_date,
+                'title': self.title, 'authors': self.authors,
+                'owner': self.owner, 'referat': self.referat}
+
+    @staticmethod
+    def from_dict(data: dict) -> 'Program':
+        program = Program()
+        program.id = data['id']
+        program.kind = data.get('kind', 'ПрЭВМ')
+        program.reg_date = data['reg_date']
+        program.title = data['title']
+        program.referat = data['referat']
+        program.authors = data['authors']
+        program.owner = data['owner']
+        return program
     
     @property
     def referat(self):
